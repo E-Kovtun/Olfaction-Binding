@@ -671,7 +671,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     g2 = ap.add_argument_group("full_full")
     g2.add_argument("--full-full-mode", default="transductive",
-                     choices=["transductive", "inductive_molecule", "inductive_molecule_v5"])
+                     choices=["transductive", "inductive_molecule", "inductive_molecule_v5",
+                              "cluster_hdbscan"])
     g2.add_argument("--repeats", type=int, nargs="+", default=None,
                      help="fold 1-5 for transductive, cold-molecule seed for the inductive modes, "
                           "fold 1-5 for --regime ofm. Default: 1..5 / 42..46 respectively.")

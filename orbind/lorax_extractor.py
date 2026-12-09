@@ -47,6 +47,8 @@ so this module imports fine on a box that lacks them.
 """
 from __future__ import annotations
 
+import json
+import os
 import pathlib
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -67,6 +69,95 @@ _INIT_LOCK = threading.Lock()   # see _train_one (global manual_seed under threa
 CHEMBERTA_CARD = "DeepChem/ChemBERTa-77M-MTR"
 
 
+class _LoraxCache:
+    """Pre-tokenised SMILES + globally padded per-residue proteins.
+
+    The tokenizer is deterministic per SMILES and the protein side is a frozen
+    input (no protein encoder in LORAX), so both can be paid for once instead of
+    once per batch per epoch. `proteins.npy` is memory-mapped: a batch gathers
+    its rows, it does not rebuild a 45 MB padded block with Python loops.
+    """
+
+    def __init__(self, path):
+        self.path = pathlib.Path(path)
+        with open(self.path / "meta.json") as fh:
+            self.meta = json.load(fh)
+        self.tokens = torch.load(self.path / "tokens.pt", map_location="cpu",
+                                 weights_only=False)
+        self.proteins = np.load(self.path / "proteins.npy", mmap_mode="r")
+        self.mask = np.load(self.path / "mask.npy", mmap_mode="r")
+        self.lengths = (~np.asarray(self.mask)).sum(axis=1)
+        self.p2i = {r: i for i, r in enumerate(self.meta["protein_keys"])}
+
+    def token_batch(self, smiles, max_len):
+        n = len(smiles)
+        L = max(len(self.tokens[s][0]) for s in smiles)
+        L = min(int(L), int(max_len))
+        ids = torch.zeros((n, L), dtype=torch.long)
+        am = torch.zeros((n, L), dtype=torch.long)
+        for i, s in enumerate(smiles):
+            a, b = self.tokens[s]
+            k = min(len(a), L)
+            ids[i, :k] = torch.from_numpy(np.asarray(a[:k], dtype=np.int64))
+            am[i, :k] = torch.from_numpy(np.asarray(b[:k], dtype=np.int64))
+        return {"input_ids": ids, "attention_mask": am}
+
+    def protein_batch(self, receptors):
+        idx = np.asarray([self.p2i[r] for r in receptors], dtype=np.int64)
+        L = int(self.lengths[idx].max())
+        p = np.asarray(self.proteins[idx, :L, :], dtype=np.float32)
+        m = np.asarray(self.mask[idx, :L], dtype=bool)
+        return torch.from_numpy(p), torch.from_numpy(m)
+
+
+def build_lorax_cache(ext, pairs, out_dir):
+    """Build the one-time cache used by `_LoraxCache`.
+
+    Proteins are padded to the global max length. At M2OR scale that is a few
+    GB on NFS, which is cheaper than rebuilding a padded block 25k times per
+    repeat; the array is memory-mapped by the loader.
+    """
+    ext._ensure_loaded()
+    tokenizer = ext._load_tokenizer()
+    out = pathlib.Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+
+    keys = sorted(ext._proteins)
+    dim = int(next(iter(ext._proteins.values())).shape[-1])
+    max_len = max(len(ext._proteins[k]) for k in keys)
+    proteins = np.zeros((len(keys), max_len, dim), dtype=np.float32)
+    mask = np.ones((len(keys), max_len), dtype=bool)
+    for i, k in enumerate(keys):
+        p = np.asarray(ext._proteins[k], dtype=np.float32)
+        proteins[i, :len(p)] = p
+        mask[i, :len(p)] = False
+    np.save(out / "proteins.npy", proteins)
+    np.save(out / "mask.npy", mask)
+
+    smiles = sorted({str(s) for s in pairs["smiles"].dropna().unique()})
+    tokens = {}
+    for s in smiles:
+        enc = tokenizer(s, padding=False, truncation=True,
+                        max_length=int(ext.max_smiles_len))
+        tokens[s] = (np.asarray(enc["input_ids"], dtype=np.int32),
+                     np.asarray(enc["attention_mask"], dtype=np.int32))
+    torch.save(tokens, out / "tokens.pt")
+
+    meta = dict(
+        protein_keys=keys, protein_path=str(ext.protein_path),
+        chemberta_card=str(ext.chemberta_card),
+        max_smiles_len=int(ext.max_smiles_len),
+        n_proteins=len(keys), max_protein_len=int(max_len), prot_dim=dim,
+        n_smiles=len(smiles),
+    )
+    with open(out / "meta.json", "w") as fh:
+        json.dump(meta, fh, indent=2)
+    print(f"lorax cache: {out}  proteins={len(keys)}x{max_len}x{dim}  "
+          f"smiles={len(smiles)}", flush=True)
+    return out
+
+
+
 # --------------------------------------------------------------------------- data plumbing
 
 class _LoraxDataset(Dataset):
@@ -75,55 +166,77 @@ class _LoraxDataset(Dataset):
     The molecule is the raw SMILES (tokenized in the collate by ChemBERTa's own
     tokenizer); the protein is the frozen per-residue ESM-1b matrix."""
 
-    def __init__(self, pairs: pd.DataFrame, proteins: dict, weights):
+    def __init__(self, pairs: pd.DataFrame, proteins: dict, weights, cache=None):
         self.pairs = pairs.reset_index(drop=True)
         self.proteins = proteins
         self.weights = weights
+        self.cache = cache
 
     def __len__(self) -> int:
         return len(self.pairs)
 
     def __getitem__(self, idx: int):
         row = self.pairs.iloc[idx]
+        if self.cache is not None:
+            return (str(row.smiles), str(row.receptor),
+                    np.float32(row.label),
+                    np.float32(1.0 if self.weights is None else self.weights[idx]))
         return (str(row.smiles),
                 np.asarray(self.proteins[row.receptor], dtype=np.float32),
                 np.float32(row.label),
                 np.float32(1.0 if self.weights is None else self.weights[idx]))
 
 
-def _make_collate(tokenizer, max_smiles_len: int):
+def _make_collate(tokenizer, max_smiles_len: int, cache=None):
     """Tokenize the SMILES batch (pad to batch max) and pad the per-residue
     protein matrices to the batch max. `prot_pad` is True where a slot is
-    padding (bool key-padding mask, i.e. "ignore")."""
+    padding (bool key-padding mask, i.e. "ignore"). With a cache, neither the
+    tokenizer nor the Python padding loop runs."""
     def collate(batch):
+        if cache is not None:
+            smiles, recs, labels, weights = zip(*batch)
+            tok = cache.token_batch(smiles, max_smiles_len)
+            prot, pad = cache.protein_batch(recs)
+            return (tok, prot, pad,
+                    torch.tensor(labels, dtype=torch.float32),
+                    torch.tensor(weights, dtype=torch.float32))
         smiles, prots, labels, weights = zip(*batch)
         tok = tokenizer(list(smiles), padding=True, truncation=True,
                         max_length=max_smiles_len, return_tensors="pt")
         lengths = [len(p) for p in prots]
         width = max(lengths)
         prot_dim = prots[0].shape[-1]
-        x = torch.zeros(len(prots), width, prot_dim, dtype=torch.float32)
-        pad = torch.ones(len(prots), width, dtype=torch.bool)
+        # Build the padded protein block in NumPy and hand it to torch once.
+        # The obvious `for i: x[i,:n] = torch.from_numpy(p)` loop is 1.0-1.7 s per
+        # 21-protein batch on this box (torch per-slice copy overhead), while the
+        # NumPy fill + one `from_numpy` is ~0.01 s -- and it produces the identical
+        # tensor. LORAX was data-bound, not GPU-bound, so this is the whole fix.
+        x_np = np.zeros((len(prots), width, prot_dim), dtype=np.float32)
+        pad_np = np.ones((len(prots), width), dtype=bool)
         for i, p in enumerate(prots):
             n = len(p)
-            x[i, :n] = torch.from_numpy(p)
-            pad[i, :n] = False
-        return (dict(tok), x, pad,
+            x_np[i, :n] = p
+            pad_np[i, :n] = False
+        return (dict(tok), torch.from_numpy(x_np), torch.from_numpy(pad_np),
                 torch.tensor(labels, dtype=torch.float32),
                 torch.tensor(weights, dtype=torch.float32))
     return collate
 
 
-def _make_loader(df, proteins, weights, tokenizer, max_smiles_len, batch_size, train):
-    ds = _LoraxDataset(df, proteins, weights)
+def _make_loader(df, proteins, weights, tokenizer, max_smiles_len, batch_size, train, cache=None):
+    ds = _LoraxDataset(df, proteins, weights, cache=cache)
     # pin_memory overlaps the host->device copy with compute (a pin-memory THREAD
     # in this process -- safe). Deliberately NO num_workers>0: each repeat already
     # runs inside a spawn-ed, CUDA-initialised process, so fork-based DataLoader
     # workers would hit the same fork-after-CUDA landmine the driver's spawn design
     # exists to avoid -- and the Dataset holds the whole per-residue ESM dict, which
     # every worker would re-pickle. Collation stays in-process.
-    return DataLoader(ds, batch_size=batch_size, shuffle=train, pin_memory=torch.cuda.is_available(),
-                      collate_fn=_make_collate(tokenizer, max_smiles_len))
+    # A cached batch is already assembled from pre-tokenised/pre-padded arrays;
+    # pinning it costs ~0.10 s/batch on this box, more than the H2D copy it
+    # overlaps. Keep pinning only on the un-cached path.
+    pin = torch.cuda.is_available() and cache is None
+    return DataLoader(ds, batch_size=batch_size, shuffle=train, pin_memory=pin,
+                      collate_fn=_make_collate(tokenizer, max_smiles_len, cache=cache))
 
 
 def _to_device(tok: dict, device):
@@ -213,16 +326,16 @@ def _build_lora_chemberta(card: str, r: int, alpha: int, dropout: float):
 # --------------------------------------------------------------------------- training
 
 def _train_one(build_model, load_tokenizer, train_df, val_df, test_df, proteins,
-               w_train, w_val, w_test, hp, device, checkpoint_path=None):
+               w_train, w_val, w_test, hp, device, checkpoint_path=None, cache=None):
     """Same protocol as prosmith_extractor._train_one: Adam over the trainable
     (LoRA + cross-attn + proj) params, fixed epochs, no scheduler/early-stop,
     keep the best-val-loss weights. Weighted BCE on logits (Hladis/M2OR weights
     when present). If `checkpoint_path` exists, skip training and only embed."""
     tokenizer = load_tokenizer()
     val_loader = _make_loader(val_df, proteins, w_val, tokenizer, hp["max_smiles_len"],
-                              hp["batch_size"], train=False)
+                              hp["batch_size"], train=False, cache=cache)
     test_loader = _make_loader(test_df, proteins, w_test, tokenizer, hp["max_smiles_len"],
-                               hp["batch_size"], train=False)
+                               hp["batch_size"], train=False, cache=cache)
 
     with _INIT_LOCK:
         torch.manual_seed(hp["seed"])
@@ -233,23 +346,29 @@ def _train_one(build_model, load_tokenizer, train_df, val_df, test_df, proteins,
         return _embed(model, val_loader, device), _embed(model, test_loader, device), model
 
     train_loader = _make_loader(train_df, proteins, w_train, tokenizer, hp["max_smiles_len"],
-                                hp["batch_size"], train=True)
+                                hp["batch_size"], train=True, cache=cache)
     params = [p for p in model.parameters() if p.requires_grad]
     opt = torch.optim.Adam(params, lr=hp["lr"])
 
     batch_loss = batch_loss_fn(hp["task"])   # BCE, or squared error under regression
 
     best_val, best_state = np.inf, None
+    n_batches = len(train_loader)
     for ep in range(hp["epochs"]):
         model.train()
         run_loss, seen = 0.0, 0
-        for smi_tok, prot, pad, y, w in train_loader:
+        it = iter(train_loader)
+        for bi in range(n_batches):
+            smi_tok, prot, pad, y, w = next(it)
             opt.zero_grad(set_to_none=True)
             logits = model(_to_device(smi_tok, device), prot.to(device), pad.to(device))
             loss = batch_loss(logits, y.to(device), w.to(device))
             loss.backward()
             opt.step()
             run_loss += float(loss) * len(y); seen += len(y)
+            if ep == 0 and (bi == 0 or (bi + 1) % 50 == 0):
+                print(f"    lorax epoch 1 batch {bi + 1}/{n_batches} "
+                      f"loss={run_loss / max(seen, 1):.4f}", flush=True)
 
         model.eval()
         total, n = 0.0, 0
@@ -295,9 +414,11 @@ def _run_models(ext, pairs, train_idx, val_idx, test_idx, seed, checkpoint_dir=N
                            if checkpoint_dir is not None else None)
         e_val, e_test, model = _train_one(
             ext._build_model, ext._load_tokenizer, train_df, val_df, test_df, ext._proteins,
-            w_train, w_val, w_test, hp, device, checkpoint_path=checkpoint_path)
+            w_train, w_val, w_test, hp, device, checkpoint_path=checkpoint_path,
+            cache=getattr(ext, "_cache", None))
         train_loader = _make_loader(train_df, ext._proteins, w_train, ext._load_tokenizer(),
-                                    hp["max_smiles_len"], hp["batch_size"], train=False)
+                                    hp["max_smiles_len"], hp["batch_size"], train=False,
+                                    cache=getattr(ext, "_cache", None))
         return m, _embed(model, train_loader, device), e_val, e_test, model
 
     # ChemBERTa fine-tuning is heavy; unlike ProSmith we run the n_models jobs
@@ -353,6 +474,10 @@ class LoraxExtractor:
     epochs: int = 15               # config_m2or train_lorax.train_epochs
     batch_size: int = 21           # config_m2or train_lorax.batch_size
     max_smiles_len: int = 256
+    # Optional one-time cache built by `build_lorax_cache`: tokenised SMILES and
+    # globally padded per-residue proteins. Also read from ORBIND_LORAX_CACHE so
+    # a runner can turn it on without touching the source parser.
+    cache_dir: str | None = None
     seed_offset: int = 5000
     # The task axis (orbind/tasks.py). `run_ensemble` overwrites this to match
     # the run, so this head's criterion and the boosting head downstream agree.
@@ -366,12 +491,22 @@ class LoraxExtractor:
         self.path = f"{self.protein_path} + {self.chemberta_card}"
         self._proteins = None
         self._tokenizer = None
+        self._cache = None
+        if self.cache_dir is None:
+            self.cache_dir = os.environ.get("ORBIND_LORAX_CACHE") or None
+        if self.cache_dir is None and "esm3_per_residue_m2or" in str(self.protein_path):
+            default = (pathlib.Path(__file__).resolve().parents[1]
+                       / "data" / "processed" / "lorax_cache" / "m2or_chemberta_esm3")
+            if default.exists():
+                self.cache_dir = str(default)
 
     def _ensure_loaded(self):
         # per-residue npz is ~1.9 GB and --max-parallel pickles the extractor to
         # each worker, so it's loaded lazily (see ProSmith's same note).
         if self._proteins is None:
             self._proteins = D.load_npz_dict(self.protein_path)
+        if self.cache_dir and self._cache is None:
+            self._cache = _LoraxCache(self.cache_dir)
 
     def _load_tokenizer(self):
         if self._tokenizer is None:
@@ -383,6 +518,7 @@ class LoraxExtractor:
         state = self.__dict__.copy()
         state["_proteins"] = None
         state["_tokenizer"] = None
+        state["_cache"] = None
         return state
 
     def _build_model(self):

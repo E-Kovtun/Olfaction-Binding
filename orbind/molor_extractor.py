@@ -41,6 +41,8 @@ them.
 from __future__ import annotations
 
 import pathlib
+import os
+import pathlib
 import threading
 from dataclasses import dataclass, field
 
@@ -51,6 +53,7 @@ import torch.nn as nn
 from torch.utils.data import DataLoader, Dataset
 
 from . import dataset as D
+from .batch_utils import pad_protein_mask
 from .prosmith_extractor import _M2ORWeights   # identical Hladis/M2OR weighting
 from .tasks import batch_loss_fn, check_task
 
@@ -109,13 +112,7 @@ def _make_collate(max_node_len: int):
 
         lengths = [len(p) for p in prots]
         width = max(lengths)
-        prot_dim = prots[0].shape[-1]
-        prot = torch.zeros(len(prots), width, prot_dim, dtype=torch.float32)
-        seq_mask = torch.zeros(len(prots), width, dtype=torch.float32)
-        for i, p in enumerate(prots):
-            n = len(p)
-            prot[i, :n] = torch.from_numpy(p)
-            seq_mask[i, :n] = 1.0
+        prot, seq_mask = pad_protein_mask(prots, width=width)
 
         node_mask = torch.zeros(len(graphs), max_node_len, dtype=torch.float32)
         for i, g in enumerate(graphs):
@@ -131,6 +128,70 @@ def _make_loader(df, graphs, proteins, weights, max_node_len, batch_size, train)
     ds = _MolorDataset(df, graphs, proteins, weights)
     return DataLoader(ds, batch_size=batch_size, shuffle=train,
                       collate_fn=_make_collate(max_node_len))
+
+
+class _PrebuiltLoader:
+    """Yield already-collated batches; shuffle batch order only.
+
+    The DGL `dgl.batch` and protein padding are paid once by
+    `build_molor_batches`, not once per epoch. Batch composition is fixed;
+    `shuffle` permutes the prebuilt batches, not the rows inside them.
+    """
+
+    def __init__(self, batches, shuffle=False, proteins=None):
+        self.batches = batches
+        self.shuffle = bool(shuffle)
+        self.proteins = proteins
+
+    def __len__(self):
+        return len(self.batches)
+
+    def __iter__(self):
+        order = (torch.randperm(len(self.batches)).tolist()
+                 if self.shuffle else range(len(self.batches)))
+        for i in order:
+            bg, recs, node_mask, y, w = self.batches[i]
+            if self.proteins is None:
+                yield bg, recs, node_mask, y, w
+            else:
+                prot, seq_mask = pad_protein_mask(
+                    [self.proteins[r] for r in recs])
+                yield bg, prot, seq_mask, node_mask, y, w
+
+
+def build_molor_batches(df, graphs, proteins, weights, max_node_len, batch_size):
+    """One pass of the old collate, storing only the DGL batch and receptor keys.
+
+    Proteins are looked up per batch from the in-memory dict instead of being
+    written 276 times to disk; that padding is ~0.01 s, while `dgl.batch` is
+    the 14-core step we are removing from every epoch.
+    """
+    ds = _MolorDataset(df, graphs, proteins, weights)
+    collate = _make_collate(max_node_len)
+    batches = []
+    for start in range(0, len(ds), batch_size):
+        end = min(start + batch_size, len(ds))
+        items = [ds[i] for i in range(start, end)]
+        bg, _prot, _seq, node_mask, y, w = collate(items)
+        recs = [str(x) for x in df.iloc[start:end]["receptor"]]
+        batches.append((bg, recs, node_mask, y, w))
+    return batches
+
+
+def _load_molor_cache(cache_dir, train_idx):
+    """Pick the prebuilt file whose train split matches this run.
+
+    The cache is keyed by SPLIT, not by model seed: seed 42 is also used as a
+    model seed for other splits, so keying by seed silently loaded repeat 42
+    for split 43 (35,261 vs 35,032 rows) and made XGBoost fail.
+    """
+    want = np.asarray(train_idx)
+    for p in sorted(pathlib.Path(cache_dir).glob("repeat_*.pt")):
+        c = torch.load(p, map_location="cpu", weights_only=False)
+        got = c.get("train_idx")
+        if got is not None and np.array_equal(np.asarray(got), want):
+            return c
+    return None
 
 
 @torch.inference_mode()
@@ -240,15 +301,19 @@ class _MolorMM(nn.Module):
 # --------------------------------------------------------------------------- training
 
 def _train_one(build_model, train_df, val_df, test_df, graphs, proteins,
-               w_train, w_val, w_test, hp, device, checkpoint_path=None):
+               w_train, w_val, w_test, hp, device, checkpoint_path=None, cache=None):
     """Same protocol as prosmith/lorax _train_one: Adam over the model params,
     fixed epochs, no scheduler/early-stop, keep the best-val-loss weights.
     Weighted BCE on logits (Hladis/M2OR weights when present). If
     `checkpoint_path` exists, skip training and only embed."""
-    val_loader = _make_loader(val_df, graphs, proteins, w_val, hp["max_node_len"],
-                              hp["batch_size"], train=False)
-    test_loader = _make_loader(test_df, graphs, proteins, w_test, hp["max_node_len"],
-                               hp["batch_size"], train=False)
+    if cache is not None:
+        val_loader = _PrebuiltLoader(cache["val"], shuffle=False, proteins=proteins)
+        test_loader = _PrebuiltLoader(cache["test"], shuffle=False, proteins=proteins)
+    else:
+        val_loader = _make_loader(val_df, graphs, proteins, w_val, hp["max_node_len"],
+                                  hp["batch_size"], train=False)
+        test_loader = _make_loader(test_df, graphs, proteins, w_test, hp["max_node_len"],
+                                   hp["batch_size"], train=False)
 
     with _INIT_LOCK:
         torch.manual_seed(hp["seed"])
@@ -258,8 +323,11 @@ def _train_one(build_model, train_df, val_df, test_df, graphs, proteins,
         model.load_state_dict(torch.load(checkpoint_path, map_location=device))
         return _embed(model, val_loader, device), _embed(model, test_loader, device), model
 
-    train_loader = _make_loader(train_df, graphs, proteins, w_train, hp["max_node_len"],
-                                hp["batch_size"], train=True)
+    if cache is not None:
+        train_loader = _PrebuiltLoader(cache["train"], shuffle=True, proteins=proteins)
+    else:
+        train_loader = _make_loader(train_df, graphs, proteins, w_train, hp["max_node_len"],
+                                    hp["batch_size"], train=True)
     opt = torch.optim.Adam(model.parameters(), lr=hp["lr"], weight_decay=hp["weight_decay"])
 
     batch_loss = batch_loss_fn(hp["task"])   # BCE, or squared error under regression
@@ -313,6 +381,7 @@ def _run_models(ext, pairs, train_idx, val_idx, test_idx, seed, checkpoint_dir=N
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     train_df, val_df, test_df = pairs.iloc[train_idx], pairs.iloc[val_idx], pairs.iloc[test_idx]
+    cache = _load_molor_cache(ext.cache_dir, train_idx) if getattr(ext, "cache_dir", None) else None
 
     w = _M2ORWeights.maybe_build(pairs)
     w_train = None if w is None else w.per_row[train_idx]
@@ -325,9 +394,12 @@ def _run_models(ext, pairs, train_idx, val_idx, test_idx, seed, checkpoint_dir=N
                            if checkpoint_dir is not None else None)
         e_val, e_test, model = _train_one(
             ext._build_model, train_df, val_df, test_df, ext._graphs, ext._proteins,
-            w_train, w_val, w_test, hp, device, checkpoint_path=checkpoint_path)
-        train_loader = _make_loader(train_df, ext._graphs, ext._proteins, w_train,
-                                    hp["max_node_len"], hp["batch_size"], train=False)
+            w_train, w_val, w_test, hp, device, checkpoint_path=checkpoint_path,
+            cache=cache)
+        train_loader = (_PrebuiltLoader(cache["train"], shuffle=False, proteins=ext._proteins)
+                        if cache is not None
+                        else _make_loader(train_df, ext._graphs, ext._proteins, w_train,
+                                          hp["max_node_len"], hp["batch_size"], train=False))
         return m, _embed(model, train_loader, device), e_val, e_test, model
 
     # The GCN is light, but a live molecule encoder per model is still non-trivial;
@@ -382,6 +454,7 @@ class MolorExtractor:
     weight_decay: float = 0.0
     epochs: int = 30
     batch_size: int = 128          # MolOR_canonical batch_size
+    cache_dir: str | None = None   # prebuilt DGL batches, one file per repeat
     add_self_loop: bool = True
     seed_offset: int = 7000
     # The task axis (orbind/tasks.py). `run_ensemble` overwrites this to match
@@ -398,6 +471,13 @@ class MolorExtractor:
         self._graphs = None          # {smiles: DGLGraph} for covered molecules
         self._in_feats = None
         self._max_node_len = None
+        if self.cache_dir is None:
+            self.cache_dir = os.environ.get("ORBIND_MOLOR_CACHE") or None
+        if self.cache_dir is None and "esm3_per_residue_m2or" in str(self.protein_path):
+            default = (pathlib.Path(__file__).resolve().parents[1]
+                       / "data" / "processed" / "molor_cache" / "hdbscan")
+            if default.exists():
+                self.cache_dir = str(default)
 
     def _ensure_loaded(self):
         # per-residue npz is ~1.9 GB and --max-parallel pickles the extractor to

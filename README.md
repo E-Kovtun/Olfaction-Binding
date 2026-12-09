@@ -80,6 +80,41 @@ repository root and call the interpreter of the environment named in it. A metho
 the wrong environment does not always crash: it can silently load a stale checkpoint
 instead of training.
 
+### 1.1 One-time caches (do this once, before any producer)
+
+```bash
+.venv-controls/bin/python scripts/rebuttal/precompute_caches.py
+```
+
+This builds two caches:
+
+* `data/processed/lorax_cache/m2or_chemberta_esm3/` (~5.1 GB): tokenised SMILES and
+  globally padded ESM3 per-residue proteins. LORAX reads it through
+  `ORBIND_LORAX_CACHE`; the loader is ~0.011 s/batch instead of ~0.05–0.09.
+* `data/processed/molor_cache/hdbscan/repeat_{42..46}.pt` (~0.13–0.15 GB each,
+  ~0.65 GB total): prebuilt `dgl.batch` of 128 molecule graphs per training batch.
+  MolOR reads it through `ORBIND_MOLOR_CACHE`; this removes the 14-core `dgl.batch`
+  from every epoch (measured ~10 → ~1.9 min/epoch).
+
+Beyond these two there is deliberately **no disk cache**:
+
+| method | what was actually slow | what changed | expected |
+|---|---|---|---|
+| LORAX | tokenizer + per-batch protein padding | disk cache | 5–15× on the data path |
+| MolOR | `dgl.batch` of 128 graphs on CPU every epoch | prebuilt DGL batches + shared protein pad | ~5× (10 → 1.9 min/epoch) |
+| ProSmith | per-slice `x[i,:n] = torch.from_numpy(...)` in collate | shared NumPy pad in `orbind/batch_utils.py` | 2–5× overall |
+| Hladiš | per-atom padding loop; molecule graphs already built once | NumPy atom block | ~1.1–1.3× |
+| OlfaGraph | graph built per split, ~1 min per graph | nothing | ~1× (no cache needed) |
+
+ProSmith/Hladiš build their molecule graphs once per run already; a disk cache would
+add I/O without removing a repeated step. OlfaGraph's graph is cheap relative to its
+training, so caching it is not worth a second artifact format.
+
+The shared pad is measurable on its own: a `21 x ~350 x 1536` protein batch takes
+**1.04 s** with the old per-slice torch copy and **0.013 s** with
+`orbind/batch_utils.pad_protein_batch` (~80× on that stage); the end-to-end speedup is
+smaller because the model still runs.
+
 ---
 
 ## 2. Data
@@ -330,6 +365,35 @@ ProSmith paper, shipped in the same release (§2.2). The `mol=gin:` source type 
 generic loader for any molecular `.npz`; its third field is a label only, and the file
 decides the embedding. On the insect datasets a third head, `cls+prot` (`12`), is fitted as
 well; no table reads it.
+
+**LORAX/MolOR caches (one-time, measured).** LORAX's protein side is a frozen input, not an
+encoder, and its SMILES are deterministic. Both can be paid for once instead of once per
+batch per epoch:
+
+```bash
+.venv-controls/bin/python scripts/rebuttal/precompute_caches.py
+# LORAX: data/processed/lorax_cache/m2or_chemberta_esm3/ (5.1 GB)
+# MolOR: data/processed/molor_cache/hdbscan/repeat_{42..46}.pt (~0.65 GB)
+```
+
+Then turn them on with the environment variables; `train_ensemble_boost.py` needs no new flag:
+
+```bash
+ORBIND_LORAX_CACHE=$PWD/data/processed/lorax_cache/m2or_chemberta_esm3 \
+ORBIND_MOLOR_CACHE=$PWD/data/processed/molor_cache/hdbscan \
+  .venv-controls/bin/python scripts/modeling/train/train_ensemble_boost.py ...
+```
+
+On the current 2xA100 host the cached loader takes **~0.011 s/batch** (steady state,
+`pin_memory` automatically off for the cached path) against ~0.05–0.09 s/batch uncached.
+The first cached LORAX epoch took **2:20**; all 15 epochs finished in **18:14**, and the
+whole repeat including embedding and the XGBoost head took **~20 min** instead of ~9.5 h.
+The epoch losses match the old uncached run exactly — the cache changes I/O, not the
+model.
+
+Caveat: the 2:20 epoch was measured with ProSmith paused; CPU contention is a separate
+factor. The cache is keyed to the ESM3 per-residue file and the ChemBERTa tokenizer —
+rebuild it if either changes.
 
 **Hladiš on the other molecular embeddings.** Appendix D compares Hladiš with each
 molecular embedding. Hladiš builds its own molecular side from SMILES, but its row is

@@ -32,7 +32,14 @@ from __future__ import annotations
 import numpy as np
 
 CRITERIA = ["coverage", "balance_bits", "entropy_bits", "disc_pairs",
-            "idf_coverage", "composite", "greedy_pair_cover", "random"]
+            "idf_coverage", "composite", "greedy_pair_cover",
+            "greedy_pair_cover_layers", "greedy_pair_cover_smooth",
+            "greedy_lowcov_diverse", "random"]
+
+#: Criteria that are an ordering, not a score vector. `select_keep_mask` treats
+#: all of them identically; the order itself comes from `compute_mol_scores`.
+_GREEDY_CRITERIA = ("greedy_pair_cover", "greedy_pair_cover_layers",
+                    "greedy_pair_cover_smooth", "greedy_lowcov_diverse")
 
 #: `random` is a control, not a ranking: it has no score vector, it needs a seed, and
 #: it belongs on a figure as a reference rather than as an eighth competitor.
@@ -47,6 +54,152 @@ def h2(p):
     """Binary entropy in bits (clipped)."""
     p = np.clip(p, 1e-12, 1 - 1e-12)
     return -(p * np.log2(p) + (1 - p) * np.log2(1 - p))
+
+
+def _pair_cover_orders(prof, active, n_prot, smooth=False):
+    """Capacity-aware layered order, or deficit-weighted smooth order.
+
+    Both orders treat a receptor pair with maxC < k as saturated at layer k:
+    a pair present in only one train molecule cannot be covered twice.
+    `smooth` instead greedily minimises sum_p (1 - C_p/maxC_p)^2 over the pairs
+    the candidate molecule covers; this is a dispersion proxy, not a max-min
+    guarantee.
+    """
+    import heapq
+
+    active = [int(m) for m in active if len(prof[int(m)]) >= 2]
+    if not active:
+        return []
+    n_mol = len(prof)
+    pair_lists = []
+    for m in range(n_mol):
+        ids = np.fromiter(sorted(prof[m]), dtype=np.int64)
+        if len(ids) < 2:
+            pair_lists.append(np.empty(0, dtype=np.int64))
+            continue
+        a, b = np.triu_indices(len(ids), k=1)
+        pair_lists.append(ids[a] * n_prot + ids[b])
+    all_pairs = np.unique(np.concatenate([p for p in pair_lists if len(p)]))
+    if not len(all_pairs):
+        return active
+    maxC_flat = np.zeros(n_prot * n_prot, dtype=np.uint16)
+    for p in pair_lists:
+        if len(p):
+            maxC_flat[p] += 1
+    maxC = maxC_flat[all_pairs]
+    C = np.zeros(n_prot * n_prot, dtype=np.uint16)
+    rem = set(active)
+
+    if smooth:
+        def score(i):
+            p = pair_lists[i]
+            if not len(p):
+                return 0.0
+            r = C[p].astype(np.float64) / maxC_flat[p]
+            return float(((1.0 - r) ** 2).sum())
+        heap = [(-score(i), i) for i in rem]
+        heapq.heapify(heap)
+        order = []
+        while rem:
+            while True:
+                _, i = heapq.heappop(heap)
+                if i not in rem:
+                    continue
+                g = score(i)
+                if heap and -heap[0][0] > g:
+                    heapq.heappush(heap, (-g, i))
+                    continue
+                break
+            rem.remove(i)
+            order.append(i)
+            C[pair_lists[i]] += 1
+        return order
+
+    target = 1
+    below = int(len(all_pairs))
+    def gain(i):
+        p = pair_lists[i]
+        return int(((C[p] < target) & (maxC_flat[p] >= target)).sum())
+    heap = [(-gain(i), i) for i in rem]
+    heapq.heapify(heap)
+    order = []
+    while rem:
+        while True:
+            _, i = heapq.heappop(heap)
+            if i not in rem:
+                continue
+            g = gain(i)
+            if heap and -heap[0][0] > g:
+                heapq.heappush(heap, (-g, i))
+                continue
+            break
+        rem.remove(i)
+        order.append(i)
+        p = pair_lists[i]
+        old = C[p]
+        C[p] = old + 1
+        below -= int(((old < target) & (C[p] >= target) & (maxC_flat[p] >= target)).sum())
+        if below == 0 and target < int(maxC.max()):
+            target += 1
+            below = int(((C[all_pairs] < target) & (maxC >= target)).sum())
+            heap = [(-gain(j), j) for j in rem]
+            heapq.heapify(heap)
+    return order
+
+
+def _lowcov_diverse_order(prof, active, n_prot, npos, n_bins=5):
+    """Low-coverage + coverage-stratified + receptor-profile diversity.
+
+    Eligible molecules are split into coverage-quantile bins.  The order walks
+    the bins round-robin (low bin first), and inside a bin picks the molecule
+    farthest from the already chosen receptor profiles under Jaccard distance.
+    Thus any prefix spans the coverage range but stays low-coverage-heavy, and
+    within each coverage stratum it avoids near-duplicate receptor panels.
+    One median-coverage positive is pinned first so very small K still has a
+    positive edge.
+    """
+    active = [int(m) for m in active if len(prof[int(m)]) > 0]
+    if not active:
+        return []
+    n = len(active)
+    V = np.zeros((n, n_prot), dtype=np.float32)
+    for i, m in enumerate(active):
+        V[i, list(prof[m])] = 1.0
+    cov = V.sum(1)
+    inter = V @ V.T
+    union = cov[:, None] + cov[None, :] - inter
+    dist = 1.0 - inter / np.maximum(union, 1.0)
+    sorted_idx = np.argsort(cov, kind="stable")
+    bins = [list(map(int, b)) for b in np.array_split(sorted_idx, min(n_bins, n))]
+    selected = []
+    chosen = np.zeros(n, dtype=bool)
+    def take(bin_i, pos):
+        idx = bins[bin_i].pop(pos)
+        chosen[idx] = True
+        selected.append(active[idx])
+        return idx
+    # positive anchor near the median coverage
+    pos_idx = [i for i in range(n) if npos[active[i]] > 0]
+    if pos_idx:
+        med = float(np.median(cov))
+        anchor = min(pos_idx, key=lambda i: (abs(cov[i] - med), active[i]))
+        for bi, b in enumerate(bins):
+            if anchor in b:
+                take(bi, b.index(anchor)); break
+    while any(bins):
+        for bi, b in enumerate(bins):
+            if not b:
+                continue
+            if not selected:
+                best_pos = min(range(len(b)), key=lambda j: (cov[b[j]], active[b[j]]))
+            else:
+                def score(j):
+                    idx = b[j]
+                    return (float(dist[idx, chosen].min()) if chosen.any() else 0.0,
+                            -float(cov[idx]), -active[idx])
+                best_pos = max(range(len(b)), key=score)
+            take(bi, best_pos)
+    return selected
 
 
 def _greedy_pair_cover_order(prof, active, n_prot):
@@ -79,7 +232,8 @@ def _greedy_pair_cover_order(prof, active, n_prot):
 
 
 def compute_mol_scores(mol_ids, prot_ids, y, n_mol, n_prot,
-                       need_greedy: bool = True, pos_threshold=None):
+                       need_greedy: bool = True, pos_threshold=None,
+                       greedy_kind: str = "greedy_pair_cover"):
     """Per-molecule criterion scores from TRAIN edges.
 
     `mol_ids`/`prot_ids`/`y` are parallel arrays over train pairs (local indices,
@@ -130,7 +284,16 @@ def compute_mol_scores(mol_ids, prot_ids, y, n_mol, n_prot,
     SCORE = {"coverage": cov.astype(float), "balance_bits": balance,
              "entropy_bits": entropy_bits, "disc_pairs": disc_pairs,
              "idf_coverage": idf_cov, "composite": composite}
-    g_order = _greedy_pair_cover_order(prof, active, n_prot) if need_greedy else None
+    if need_greedy:
+        if greedy_kind == "greedy_pair_cover":
+            g_order = _greedy_pair_cover_order(prof, active, n_prot)
+        elif greedy_kind == "greedy_lowcov_diverse":
+            g_order = _lowcov_diverse_order(prof, active, n_prot, npos)
+        else:
+            g_order = _pair_cover_orders(prof, active, n_prot,
+                                         smooth=(greedy_kind == "greedy_pair_cover_smooth"))
+    else:
+        g_order = None
     return {"cov": cov, "SCORE": SCORE, "g_order": g_order}
 
 
@@ -197,10 +360,10 @@ def keep_mask(criterion: str, scores: dict, K: int, n_mol: int,
         eligible = np.flatnonzero(np.asarray(cov) > 0)
         rng = np.random.default_rng(int(select_seed))
         kept = rng.permutation(eligible)[:K]
-    elif criterion == "greedy_pair_cover":
+    elif criterion in _GREEDY_CRITERIA:
         order = scores["g_order"]
         if order is None:
-            raise ValueError("greedy_pair_cover needs g_order (need_greedy=True)")
+            raise ValueError(f"{criterion} needs g_order (need_greedy=True)")
         kept = order[:K]
     else:
         ranked = [int(m) for m in np.argsort(-scores["SCORE"][criterion]) if cov[m] > 0]
@@ -222,7 +385,7 @@ def select_keep_mask(criterion, mol_ids, prot_ids, y, n_mol, n_prot, q,
     control a control: the graphs being compared differ in which molecules carry the
     messages and in nothing else -- not in how many, and not in how many edges."""
     sc = compute_mol_scores(mol_ids, prot_ids, y, n_mol, n_prot,
-                            need_greedy=(criterion == "greedy_pair_cover"),
-                            pos_threshold=pos_threshold)
+                            need_greedy=(criterion in _GREEDY_CRITERIA),
+                            pos_threshold=pos_threshold, greedy_kind=criterion)
     K = resolve_K(sc["cov"], q, k_mode)
     return keep_mask(criterion, sc, K, n_mol, select_seed=select_seed)

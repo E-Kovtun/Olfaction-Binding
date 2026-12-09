@@ -483,6 +483,9 @@ def run_ensemble(pairs: pd.DataFrame, extractors: dict[str, object], combo_spec:
         Xtr = np.concatenate([get(n)[0] for n in combo], axis=1)
         Xva = np.concatenate([get(n)[1] for n in combo], axis=1)
         Xte = np.concatenate([get(n)[2] for n in combo], axis=1)
+        print(f"DEBUG molor repeat={repeat_tag} combo={combo} "
+              f"Xtr={Xtr.shape} Xva={Xva.shape} Xte={Xte.shape} "
+              f"y_tr={y_tr.shape} y_va={y_va.shape} y_te={y_te.shape}", flush=True)
         if tune_boost_hp:
             study_name = f"repeat{repeat_tag}_combo{'+'.join(combo)}"
             clf, study = tune_boost(Xtr, y_tr, Xva, y_va, seed=seed, n_trials=n_trials,

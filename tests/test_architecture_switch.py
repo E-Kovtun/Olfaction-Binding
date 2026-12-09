@@ -234,8 +234,9 @@ def test_the_extractor_refuses_a_nonsense_ablation(tmp_path):
     kw = npz_pair(tmp_path)
     with pytest.raises(ValueError, match="edges must be one of"):
         GnnSignedExtractor(**kw, edges="negative")
-    with pytest.raises(ValueError, match="layers must be 1 or 2"):
-        GnnSignedExtractor(**kw, layers=3)
+    assert GnnSignedExtractor(**kw, layers=3, fanout=(25, 10, 10)).layers == 3
+    with pytest.raises(ValueError, match="between 1 and 4"):
+        GnnSignedExtractor(**kw, layers=5)
     with pytest.raises(ValueError, match="cannot be combined"):
         GnnSignedExtractor(**kw, edges="unsigned", edge_weight_mode="magnitude")
 

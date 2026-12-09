@@ -676,15 +676,15 @@ class _SignedSage(nn.Module):
         # change every number on disk. The default (signed, two layers) builds exactly
         # what it built before.
         if conv != "none":
-            self.conv1 = HeteroConv({ETYPE: mk(1), RTYPE: mk(1)}, aggr="sum")
-            if self.signed:
-                self.conv1_neg = HeteroConv({ETYPE_NEG: mk(1), RTYPE_NEG: mk(1)},
-                                            aggr="sum")
-            if self.layers == 2:
-                self.conv2 = HeteroConv({ETYPE: mk(2), RTYPE: mk(2)}, aggr="sum")
+            # One HeteroConv per layer, signed negative stack included. The loop
+            # creates conv1, conv1_neg, conv2, conv2_neg in exactly the order the
+            # hand-written two-layer version did, so every 1/2-layer number and
+            # state_dict on disk stays byte-identical; conv3+ are new names.
+            for li in range(1, self.layers + 1):
+                setattr(self, f"conv{li}", HeteroConv({ETYPE: mk(li), RTYPE: mk(li)}, aggr="sum"))
                 if self.signed:
-                    self.conv2_neg = HeteroConv({ETYPE_NEG: mk(2), RTYPE_NEG: mk(2)},
-                                                aggr="sum")
+                    setattr(self, f"conv{li}_neg",
+                            HeteroConv({ETYPE_NEG: mk(li), RTYPE_NEG: mk(li)}, aggr="sum"))
         self.dec = nn.Sequential(
             nn.Linear(2 * hidden, hidden), nn.LeakyReLU(self.LEAK), nn.Dropout(dropout),
             nn.Linear(hidden, hidden // 2), nn.LeakyReLU(self.LEAK), nn.Dropout(dropout),
@@ -776,7 +776,7 @@ def _dgi_loss(weight_mat, z_pos, z_neg):
 def _train_one(build_model, x_mol, x_prot, pos_eidx, neg_eidx,
                 mol_idx_train, prot_idx_train, y_train, hp, device, checkpoint_path=None,
                 dgi_weight=0.0, dgi_scope="shared", hidden=None, pos_ew=None, neg_ew=None,
-                deterministic_init=False, fanout=None):
+                deterministic_init=False, fanout=None, row_weight=None):
     """Full-batch training loop (the whole graph is small enough to fit in
     one forward/backward per epoch): BCE loss on train-row decodes, fixed
     epoch count, no early stopping, no LR scheduler -- matches the actual v5
@@ -833,6 +833,11 @@ def _train_one(build_model, x_mol, x_prot, pos_eidx, neg_eidx,
     # byte-identical; regression just swaps in plain squared error.
     if hp.get("task", "classification") == "regression":
         loss_fn = nn.MSELoss()
+    elif row_weight is not None:
+        # Hladis/M2OR sample weights already contain the class-imbalance term;
+        # adding pos_weight here would square it.
+        loss_fn = nn.BCEWithLogitsLoss(
+            weight=torch.as_tensor(row_weight, dtype=torch.float32, device=device))
     else:
         pos = float(y_train.sum())
         pos_weight = torch.tensor([(len(y_train) - pos) / max(pos, 1.0)], device=device)
@@ -893,7 +898,9 @@ def _train_one(build_model, x_mol, x_prot, pos_eidx, neg_eidx,
 # by newly covered protein PAIRS, built from `prof`/`active` only. The other five
 # are functions of npos/nneg (`y == 1` / `y == 0`) and collapse to zeros on a
 # continuous target. See orbind/mol_selection.compute_mol_scores.
-_LABEL_AGNOSTIC_CRITERIA = {"coverage", "greedy_pair_cover", "random"}
+_LABEL_AGNOSTIC_CRITERIA = {"coverage", "greedy_pair_cover",
+                            "greedy_pair_cover_layers", "greedy_pair_cover_smooth",
+                            "greedy_lowcov_diverse", "random"}
 
 
 def _run_models(ext, pairs: pd.DataFrame, train_idx, val_idx, test_idx, seed: int, checkpoint_dir=None):
@@ -979,6 +986,14 @@ def _run_models(ext, pairs: pd.DataFrame, train_idx, val_idx, test_idx, seed: in
     mol_idx_train = train_df["inchikey"].map(mol_to_i).to_numpy().copy()
     prot_idx_train = train_df["receptor"].map(prot_to_i).to_numpy().copy()
     y_train = train_df["label"].to_numpy(dtype=np.float32)
+    train_weight = None
+    _loss_mode = getattr(ext, "loss_weight_mode", "none")
+    if _loss_mode != "none":
+        from .prosmith_extractor import _M2ORWeights
+        _w = _M2ORWeights.maybe_build(pairs)
+        if _w is None:
+            raise ValueError(f"{ext.name}: loss_weight_mode={_loss_mode!r} needs _DataQuality")
+        train_weight = _w.per_row[train_idx].astype(np.float32)
 
     pos, neg = _mp_edges(pairs, train_idx, mol_to_i, prot_to_i, ext.q,
                          getattr(ext, "criterion", "greedy_pair_cover"),
@@ -993,7 +1008,8 @@ def _run_models(ext, pairs: pd.DataFrame, train_idx, val_idx, test_idx, seed: in
           f"k_mode={getattr(ext, 'k_mode', 'coverage_quantile')}, "
           f"edge_threshold={getattr(ext, 'edge_threshold', 0.0)}, "
           f"edge_center={getattr(ext, 'edge_center', 'global')}, "
-          f"edge_weight_mode={getattr(ext, 'edge_weight_mode', 'none')})", flush=True)
+          f"edge_weight_mode={getattr(ext, 'edge_weight_mode', 'none')}, "
+          f"loss_weight_mode={getattr(ext, 'loss_weight_mode', 'none')})", flush=True)
     _fan = tuple(getattr(ext, "fanout", ()) or ())
     print(f"  {ext.name}: encoder {'sampled ' + '-'.join(map(str, _fan)) if _fan else 'full neighbourhood'}"
           f", {'L2-normalised per layer' if getattr(ext, 'normalize_layers', False) else 'un-normalised'}"
@@ -1024,6 +1040,7 @@ def _run_models(ext, pairs: pd.DataFrame, train_idx, val_idx, test_idx, seed: in
                                            dgi_weight=getattr(ext, "dgi_weight", 0.0),
                                            dgi_scope=getattr(ext, "dgi_scope", "shared"),
                                            hidden=ext.hidden, pos_ew=pos_ew, neg_ew=neg_ew,
+                                           row_weight=train_weight,
                                            deterministic_init=getattr(
                                                ext, "deterministic_init", False),
                                            fanout=getattr(ext, "fanout", ()))
@@ -1113,6 +1130,11 @@ class GnnSignedExtractor:
     #                    |y|=1 so it is the identity)
     edge_center: str = "global"
     edge_weight_mode: str = "none"
+    # SUPERVISION WEIGHTS. "none" is the historical unweighted BCE. "m2or_quality"
+    # multiplies each train row's loss by the Hladis/M2OR weight (quality x class x
+    # pair imbalance, `_M2ORWeights`), the same weighting LORAX/ProSmith/MolOR/Hladis
+    # use; it replaces the scalar pos_weight rather than stacking on top of it.
+    loss_weight_mode: str = "none"
     lr: float = 3e-3
     weight_decay: float = 1e-4
     clip_grad: float = 1.0
@@ -1195,7 +1217,8 @@ class GnnSignedExtractor:
     # ENCODER DEPTH. Two is the design and not a hyperparameter: exactly two hops let a
     # receptor reach other receptors through the odorants they share, which is the
     # mechanism this project claims. `layers=1` is the ablation of that claim -- a
-    # receptor then sees odorants only. `fanout` must have one entry per layer.
+    # receptor then sees odorants only. `layers=3/4` are the depth ablation; `fanout`
+    # must have one entry per layer.
     layers: int = 2
     # DEFAULT CHANGED 23.09.2026: these two were opt-in and are now ON, because the
     # architecture ablation measured them and they won every paired comparison it
@@ -1226,8 +1249,8 @@ class GnnSignedExtractor:
                              f"got {self.criterion!r}")
         if self.edges not in EDGE_MODES:
             raise ValueError(f"edges must be one of {EDGE_MODES}, got {self.edges!r}")
-        if int(self.layers) not in (1, 2):
-            raise ValueError(f"layers must be 1 or 2, got {self.layers!r}")
+        if int(self.layers) < 1 or int(self.layers) > 4:
+            raise ValueError(f"layers must be between 1 and 4, got {self.layers!r}")
         if self.edges != "signed" and self.edge_weight_mode != "none":
             # the weights are built per sign; merging or dropping a sign would leave
             # them attached to edges that are no longer there

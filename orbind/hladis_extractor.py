@@ -199,16 +199,17 @@ def _collate(batch):
     xs, eis, eas, prots, labels, weights = zip(*batch)
     b = len(xs)
     n_max = max(len(x) for x in xs)
-    x = torch.zeros(b, n_max, xs[0].shape[1])
+    x_np = np.zeros((b, n_max, xs[0].shape[1]), dtype=np.float32)
     node_mask = torch.zeros(b, n_max, dtype=torch.bool)     # True = real atom
     src, dst, ea_all = [], [], []
     for i, (xi, ei, ea) in enumerate(zip(xs, eis, eas)):
         n = len(xi)
-        x[i, :n] = torch.from_numpy(xi)
+        x_np[i, :n] = xi
         node_mask[i, :n] = True
         src.append(torch.from_numpy(ei[0]) + i * n_max)
         dst.append(torch.from_numpy(ei[1]) + i * n_max)
         ea_all.append(torch.from_numpy(ea))
+    x = torch.from_numpy(x_np)
     return (x, node_mask, torch.cat(src), torch.cat(dst), torch.cat(ea_all),
             torch.from_numpy(np.stack(prots)),
             torch.tensor(labels, dtype=torch.float32),

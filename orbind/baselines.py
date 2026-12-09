@@ -88,12 +88,19 @@ def fit_boost(Xtr, ytr, seed=42, task="classification"):
     hyperparameters (400 trees, depth 6, lr 0.1, subsample/colsample 0.8) so
     the two tasks stay comparable head-to-head. `scale_pos_weight` has no
     meaning without classes and is dropped rather than neutralised.
+
+    `ORBIND_BOOST_DEVICE=cpu` forces the head onto the CPU while the caller keeps
+    the GPU for graph training. It exists for parallel sweeps on one card: several
+    graph trainings fit on an A100, but several XGBoost processes sharing one CUDA
+    context abort in `cuMemUnmap` (docs/gotchas.md). Unset means the historical
+    behaviour -- cuda when torch sees a card, cpu otherwise.
     """
     import xgboost as xgb
     import torch
     from .tasks import check_task
     check_task(task)
-    device = "cuda" if torch.cuda.is_available() else "cpu"
+    forced = os.environ.get("ORBIND_BOOST_DEVICE", "").strip().lower()
+    device = forced or ("cuda" if torch.cuda.is_available() else "cpu")
     common = dict(n_estimators=400, max_depth=6, learning_rate=0.1,
                   subsample=0.8, colsample_bytree=0.8,
                   tree_method="hist", n_jobs=-1, random_state=seed)

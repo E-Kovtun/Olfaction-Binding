@@ -97,6 +97,7 @@ import torch.nn as nn
 from torch.utils.data import DataLoader, Dataset
 
 from . import dataset as D
+from .batch_utils import pad_protein_batch
 from .tasks import batch_loss_fn, check_task
 
 FAITHFUL_MAX_SMILES_LEN = 256    # upstream utils/datautils.py max_smiles_seq_len
@@ -182,15 +183,8 @@ def _make_collate(faithful: bool):
     fixed path, since the faithful path deliberately attends to padding."""
     def collate(batch):
         mols, prots, labels, weights = zip(*batch)
-        lengths = [len(p) for p in prots]
-        width = FAITHFUL_MAX_PROT_LEN if faithful else max(lengths)
-        prot_dim = prots[0].shape[-1]
-        x = torch.zeros(len(prots), width, prot_dim, dtype=torch.float32)
-        pad = torch.ones(len(prots), width, dtype=torch.bool)
-        for i, p in enumerate(prots):
-            n = min(len(p), width)
-            x[i, :n] = torch.from_numpy(p[:n])
-            pad[i, :n] = False
+        width = FAITHFUL_MAX_PROT_LEN if faithful else None
+        x, pad = pad_protein_batch(prots, width=width)
         return (torch.from_numpy(np.stack(mols)), x, pad,
                 torch.tensor(labels, dtype=torch.float32),
                 torch.tensor(weights, dtype=torch.float32))

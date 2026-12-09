@@ -188,12 +188,18 @@ FAMILY = {"cc": {"transductive": "rand", "inductive": "our_inductive"},
           "cc_shrinked50": {"transductive": "rand", "inductive": "our_inductive"},
           "hc_shrinked50": {"transductive": "rand", "inductive": "our_inductive"},
           "m2or": {"transductive": "transductive",
-                   "inductive": "inductive_molecule_v5"}}
+                   "inductive": "inductive_molecule_v5",
+                   "cluster70": "cluster_cold_70",
+                   "butina60": "cluster_butina_60",
+                   "hdbscan": "cluster_hdbscan"}}
 # M2OR's repeats are cold-molecule SEEDS, not folds, for the inductive regime.
 REPEATS = {"cc": {}, "hc": {}, "cc_shrinked": {}, "hc_shrinked": {},
            "cc_shrinked50": {}, "hc_shrinked50": {},
            "m2or": {"transductive": [1, 2, 3, 4, 5],
-                    "inductive": [42, 43, 44, 45, 46]}}
+                    "inductive": [42, 43, 44, 45, 46],
+                    "cluster70": [42, 43, 44, 45, 46],
+                    "butina60": [42, 43, 44, 45, 46],
+                    "hdbscan": [42, 43, 44, 45, 46]}}
 TASK = {"cc": "regression", "hc": "regression", "m2or": "classification",
         "cc_shrinked": "regression", "hc_shrinked": "regression",
         "cc_shrinked50": "regression", "hc_shrinked50": "regression"}
@@ -593,7 +599,8 @@ def _train_graph(arm, alpha, fold, seed, ds, P, args):
         # `--fanout 0 0` is how sampling is turned off; a zero entry would be
         # refused by the extractor, so it is translated here rather than there.
         fanout=tuple(f for f in (getattr(args, "fanout", None) or ()) if f > 0),
-        normalize_layers=bool(getattr(args, "normalize_layers", True)), **knob)
+        normalize_layers=bool(getattr(args, "normalize_layers", True)),
+        layers=int(getattr(args, "layers", 2)), **knob)
     t0 = time.time()
     Zp_tr, Zp_va, Zp_te = ext.fit_transform(P["pairs"], P["tr"], P["va"], P["te"], seed)
     return {"tr": Zp_tr, "va": Zp_va, "te": Zp_te}, ext, time.time() - t0
@@ -1211,7 +1218,7 @@ def main():
                          "matrix leaves the quantile nothing to cut). On m2or the variant "
                          "is part of the output filename, so both can coexist")
     ap.add_argument("--regime", nargs="+", default=["transductive", "inductive"],
-                    choices=["transductive", "inductive"],
+                    choices=["transductive", "inductive", "cluster70", "butina60", "hdbscan"],
                     help="the two PRIMARY regimes. The ligand-class holdout "
                          "(special-inductive) lives in mechanism_holdout.py")
     ap.add_argument("--alphas", type=float, nargs="+",
@@ -1261,13 +1268,17 @@ def main():
                     help="skip the per-pair prediction dump. ~50 MB for the grid, and "
                          "without it no analysis can be stratified by receptor or by "
                          "odorant after the fact -- only a rerun can")
-    ap.add_argument("--fanout", type=int, nargs=2, default=[25, 10],
-                    metavar=("L1", "L2"),
-                    help="NEIGHBOUR SAMPLING, layer 1 then layer 2: keep at most this "
+    ap.add_argument("--layers", type=int, default=2, choices=[1, 2, 3, 4],
+                    help="message-passing depth. 2 is the paper's model; 3/4 are the "
+                         "depth ablation and need matching --fanout entries")
+    ap.add_argument("--fanout", type=int, nargs="+", default=[25, 10],
+                    metavar="L",
+                    help="NEIGHBOUR SAMPLING, one entry per layer: keep at most this "
                          "many incoming edges per node, redrawn every epoch; inference "
                          "stays full-neighbourhood. GraphSAGE's own setting, 25 10, is "
                          "the default since 23.09.2026; `--fanout 0 0` turns sampling "
-                         "off and gives the encoder every root before that date used")
+                         "off and gives the encoder every root before that date used. "
+                         "For --layers 3 pass three entries, e.g. 25 10 10")
     ap.add_argument("--no-normalize-layers", dest="normalize_layers",
                     action="store_false",
                     help="do NOT L2-normalise node embeddings after every layer. The "

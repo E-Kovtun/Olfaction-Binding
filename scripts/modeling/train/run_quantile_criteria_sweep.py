@@ -133,14 +133,18 @@ def _seed_prep(seed, args, data):
     ik = pairs["inchikey"].to_numpy(); rc = pairs["receptor"].to_numpy()
     lab = pairs["label"].to_numpy().astype(np.float32)
     tr, va, te = (np.asarray(a)[cov[np.asarray(a)]] for a in _split(args, seed))
-    y_tr, y_te = lab[tr], lab[te]
-    Xm_tr, Xm_te = _pair_matrix(mol_emb, ik[tr]), _pair_matrix(mol_emb, ik[te])
-    Xp_tr_raw, Xp_te_raw = _pair_matrix(prot_emb, rc[tr]), _pair_matrix(prot_emb, rc[te])
+    y_tr, y_va, y_te = lab[tr], lab[va], lab[te]
+    Xm_tr, Xm_va, Xm_te = (_pair_matrix(mol_emb, ik[tr]), _pair_matrix(mol_emb, ik[va]),
+                              _pair_matrix(mol_emb, ik[te]))
+    Xp_tr_raw, Xp_va_raw, Xp_te_raw = (_pair_matrix(prot_emb, rc[tr]),
+                                      _pair_matrix(prot_emb, rc[va]),
+                                      _pair_matrix(prot_emb, rc[te]))
     uniq = pd.unique(ik[tr]); loc = {k: i for i, k in enumerate(uniq)}
     cov_counts = np.bincount([loc[k] for k in ik[tr]], minlength=len(uniq))
     Kq = {q: resolve_K(cov_counts, q / 100.0, args.k_mode) for q in args.quantiles}
-    return {"pairs": pairs, "tr": tr, "va": va, "te": te, "y_tr": y_tr, "y_te": y_te,
-            "Xm_tr": Xm_tr, "Xm_te": Xm_te, "Xp_tr_raw": Xp_tr_raw, "Xp_te_raw": Xp_te_raw,
+    return {"pairs": pairs, "tr": tr, "va": va, "te": te, "y_tr": y_tr, "y_va": y_va, "y_te": y_te,
+            "Xm_tr": Xm_tr, "Xm_va": Xm_va, "Xm_te": Xm_te,
+            "Xp_tr_raw": Xp_tr_raw, "Xp_va_raw": Xp_va_raw, "Xp_te_raw": Xp_te_raw,
             "uniq": uniq, "Kq": Kq}
 
 
@@ -152,28 +156,30 @@ def _boost_rows(seed, args, P):
     the features lost to predicting a constant."""
     cols = TASK_METRICS[args.task]
     sc = train_boost(np.concatenate([P["Xp_tr_raw"], P["Xm_tr"]], 1), P["y_tr"],
-                     np.concatenate([P["Xp_te_raw"], P["Xm_te"]], 1), seed=seed,
+                     np.concatenate([P["Xp_va_raw"], P["Xm_va"]], 1), seed=seed,
                      task=args.task)
-    mb = METRIC_FNS[args.task](P["y_te"], sc)
+    mb = METRIC_FNS[args.task](P["y_va"], sc)
     return [{"criterion": "boost_full", "quantile": q, "K": len(P["uniq"]), "seed": seed,
              "n_models": args.n_models, "status": "ok",
              **{k: float(mb[k]) for k in cols}}
             for q in args.quantiles]
 
 
-def _gnn_row(seed, q, crit, args, P):
+def _gnn_row(seed, q, crit, args, P, select_seed=None):
     """One (seed, quantile, criterion) GNN cell -> boost head; the schedulable unit."""
     cols = TASK_METRICS[args.task]
     ext = GnnSignedExtractor(
         name="gnn", protein_path=args.prot_embeddings,
         molecule_path=args.mol_embeddings, q=q / 100.0, criterion=crit,
         k_mode=args.k_mode, task=args.task,
-        n_models=args.n_models, epochs=args.epochs, emit="prot")
-    Zp_tr, _Zp_va, Zp_te = ext.fit_transform(P["pairs"], P["tr"], P["va"], P["te"], seed)
+        n_models=args.n_models, epochs=args.epochs, emit="prot",
+        deterministic_init=True, select_seed=(seed if select_seed is None else int(select_seed)))
+    Zp_tr, Zp_va, Zp_te = ext.fit_transform(P["pairs"], P["tr"], P["va"], P["te"], seed)
     sc = train_boost(np.concatenate([Zp_tr, P["Xm_tr"]], 1), P["y_tr"],
-                     np.concatenate([Zp_te, P["Xm_te"]], 1), seed=seed, task=args.task)
-    m = METRIC_FNS[args.task](P["y_te"], sc)
+                     np.concatenate([Zp_va, P["Xm_va"]], 1), seed=seed, task=args.task)
+    m = METRIC_FNS[args.task](P["y_va"], sc)
     return {"criterion": crit, "quantile": q, "K": int(P["Kq"][q]), "seed": seed,
+            "select_seed": (seed if select_seed is None else int(select_seed)),
             "n_models": args.n_models, "status": "ok",
             **{k: float(m[k]) for k in cols}}
 
@@ -334,7 +340,7 @@ def main() -> None:
                              _p["label"].to_numpy(), len(_mols), len(_rec), need_greedy=False,
                              pos_threshold=(0.0 if args.task == "regression" else None))
     _flat = [c for c in args.criteria
-             if c != "greedy_pair_cover" and len(np.unique(np.round(_sc["SCORE"][c], 10))) == 1]
+             if c != "random" and not c.startswith("greedy") and len(np.unique(np.round(_sc["SCORE"][c], 10))) == 1]
     if "greedy_pair_cover" in args.criteria and len(np.unique(_sc["cov"])) == 1:
         _flat.append("greedy_pair_cover")
     if _flat:
